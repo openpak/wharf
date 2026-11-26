@@ -1293,8 +1293,7 @@ struct host_set {
   object_ref<XSocket> sockets[64];
 
   void Load(const x_fd_set* guest_set) {
-    assert_true(guest_set->fd_count < 64);
-    this->count = guest_set->fd_count;
+    this->count = std::min<uint32_t>(guest_set->fd_count, 64);
     for (uint32_t i = 0; i < this->count; ++i) {
       auto socket_handle = static_cast<X_HANDLE>(guest_set->fd_array[i]);
       if (socket_handle == -1) {
@@ -1327,10 +1326,18 @@ struct host_set {
       }
       // Another guest thread can close a socket while select waits.
       const auto handle = this->sockets[i]->native_handle();
-      if (handle != static_cast<uint64_t>(-1)) {
-        FD_SET(handle, native_set);
-        ++stored;
+      if (handle == static_cast<uint64_t>(-1)) {
+        continue;
       }
+#if !XE_PLATFORM_WIN32
+      // A POSIX fd_set is a bitmap of FD_SETSIZE descriptors.
+      if (handle >= static_cast<uint64_t>(FD_SETSIZE)) {
+        XELOGE("NetDll_select: host socket {} is past FD_SETSIZE", handle);
+        continue;
+      }
+#endif  // !XE_PLATFORM_WIN32
+      FD_SET(handle, native_set);
+      ++stored;
     }
     return stored;
   }
