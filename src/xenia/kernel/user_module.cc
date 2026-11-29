@@ -469,6 +469,8 @@ object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
     return nullptr;
   }
 
+  module->is_ready_ = true;
+
   if (!kernel_state->RegisterUserModule(retain_object(module))) {
     // Already loaded?
     assert_always();
