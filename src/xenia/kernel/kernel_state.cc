@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <ranges>
+#include <utility>
+#include <vector>
 
 #include "xenia/kernel/kernel_state.h"
 
@@ -793,11 +795,18 @@ X_RESULT KernelState::FinishLoadingUserModule(
         0,  // 0 because always dynamic
     };
 
-    module->is_attached_ = true;
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      module->is_attached_ = true;
+    }
 
     auto thread_state = XThread::GetCurrentThread()->thread_state();
     processor()->Execute(thread_state, module->entry_point(), args,
                          xe::countof(args));
+  }
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    module->is_ready_ = true;
   }
   return result;
 }
@@ -1143,53 +1152,74 @@ void KernelState::OnThreadExecute(XThread* thread) {
     GuestScheduler::SpinYield(std::chrono::milliseconds(1));
   }
 
-  auto global_lock = global_critical_region_.Acquire();
-
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
-  // Call DllMain(DLL_THREAD_ATTACH) for each user module:
+  // Snapshot ready DLLs under the lock, then release it before executing guest
+  // DllMain. Skipping modules whose FinishLoadingUserModule has not completed
+  // keeps a starting thread from hijacking DLL_PROCESS_ATTACH off the loader
+  // thread (e.g. running Xam.Community's init on a title thread, which drains
+  // XAM's pending title notification listener) or entering DllMain before
+  // precompile finishes; releasing the lock avoids deadlocking against
+  // concurrent XexLoadImage / thread creation.
+  std::vector<std::pair<object_ref<UserModule>, uint64_t>> dll_calls;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (auto& user_module : user_modules_) {
+      if (user_module->is_dll_module() && user_module->entry_point() &&
+          user_module->is_ready()) {
+        const uint64_t reason =
+            user_module->is_attached()
+                ? static_cast<uint64_t>(2)   // DLL_THREAD_ATTACH - Used to call
+                                             // DLL for each thread created.
+                : static_cast<uint64_t>(1);  // DLL_PROCESS_ATTACH - Used only
+                                             // once for initialization.
+        user_module->is_attached_ = true;
+        dll_calls.emplace_back(user_module, reason);
+      }
+    }
+  }
+
+  // Call DllMain(DLL_THREAD_ATTACH) for each ready user module:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
   auto thread_state = thread->thread_state();
-  for (auto user_module : user_modules_) {
-    if (user_module->is_dll_module() && user_module->entry_point()) {
-      uint64_t args[] = {
-          user_module->handle(),
-          user_module->is_attached()
-              ? static_cast<uint64_t>(2)   // DLL_THREAD_ATTACH - Used to call
-                                           // DLL for each thread created.
-              : static_cast<uint64_t>(1),  // DLL_PROCESS_ATTACH - Used only
-                                           // once for initialization.
-          0,                               // 0 because always dynamic
-      };
-
-      user_module->is_attached_ = true;
-
-      processor()->Execute(thread_state, user_module->entry_point(), args,
-                           xe::countof(args));
-    }
+  for (auto& [user_module, reason] : dll_calls) {
+    uint64_t args[] = {
+        user_module->handle(),
+        reason,
+        0,  // 0 because always dynamic
+    };
+    processor()->Execute(thread_state, user_module->entry_point(), args,
+                         xe::countof(args));
   }
 }
 
 void KernelState::OnThreadExit(XThread* thread) {
-  auto global_lock = global_critical_region_.Acquire();
-
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
-  // Call DllMain(DLL_THREAD_DETACH) for each user module:
+  std::vector<object_ref<UserModule>> dll_modules;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (auto& user_module : user_modules_) {
+      if (user_module->is_dll_module() && user_module->entry_point() &&
+          user_module->is_ready() && user_module->is_attached()) {
+        dll_modules.push_back(user_module);
+      }
+    }
+  }
+
+  // Call DllMain(DLL_THREAD_DETACH) for each ready user module:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
   auto thread_state = thread->thread_state();
-  for (auto user_module : user_modules_) {
-    if (user_module->is_dll_module() && user_module->entry_point()) {
-      uint64_t args[] = {
-          user_module->handle(),
-          3,  // DLL_THREAD_DETACH
-          0,  // 0 because always dynamic
-      };
-      processor()->Execute(thread_state, user_module->entry_point(), args,
-                           xe::countof(args));
-    }
+  for (auto& user_module : dll_modules) {
+    uint64_t args[] = {
+        user_module->handle(),
+        3,  // DLL_THREAD_DETACH
+        0,  // 0 because always dynamic
+    };
+    processor()->Execute(thread_state, user_module->entry_point(), args,
+                         xe::countof(args));
   }
 
   emulator()->processor()->OnThreadExit(thread->thread_id());
