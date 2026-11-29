@@ -67,6 +67,7 @@ class UserModule : public XModule {
 
   bool is_executable() const { return processor_module_->is_executable(); }
   bool is_dll_module() const { return is_dll_module_; }
+  bool is_ready() const { return is_ready_; }
   bool is_attached() const {
     // Special case for skipping real XAM initialization as it will fail.
     if (bounding_filename() == "xam" || name_ == "xam" ||
@@ -121,6 +122,11 @@ class UserModule : public XModule {
   // initialization. Which should happen on main thread before main execution
   // which isn't really possible right now.
   bool is_attached_ = false;
+  // Set once FinishLoadingUserModule completes LoadContinue, precompilation,
+  // and (when call_entry is true) DLL_PROCESS_ATTACH. Prevents concurrent
+  // threads in OnThreadExecute/OnThreadExit from running DllMain before the
+  // loading thread has finished attaching the module.
+  bool is_ready_ = false;
 
  private:
   void CalculateHash();
