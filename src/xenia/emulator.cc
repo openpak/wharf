@@ -3052,11 +3052,64 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
           // created, so the dashboard receives its initial media notification
           // and starts the content scan. A raw storage broadcast is too early
           // here and is lost without the native pending listener.
+          // On a console the internal HDD exists from kernel boot and XAM's
+          // second-stage init worker (LAB_81696558, queued by xam.xex DllMain)
+          // completes before launching the dashboard at 8169678C (patched to a
+          // nop above). That worker registers app 0xFE (81AA0BA0, which handles
+          // XamContentCreateDeviceEnumerator / XamEnumerate XMsg 0x2000A),
+          // loads system modules (ximecore, Xam.Community, hud), initializes
+          // DVD tray / NUI state, and registers the background-mode handler at
+          // 81A9B230 (81696768, right before dashboard launch). Without waiting
+          // for it, the dashboard can run its single start-up scan before app
+          // 0xFE exists and get 0x80070057 / an empty device list with no
+          // retry. Wait for both the HDD device-table entry (0x81A9CB30,
+          // 20 x 0xA0, type +0x7C == 1, state +0x80 == 3) and XAM's second-
+          // stage init (app 0xFE + 81A9B230), at most 10 s.
           constexpr uint32_t kXamTitleNotifications = 0x816A94E0;
           const auto* notify_insn =
               memory()->TranslateVirtual<const xe::be<uint32_t>*>(
                   kXamTitleNotifications);
-          if (static_cast<uint32_t>(*notify_insn) == 0x7D8802A6) {
+          const bool has_17559_xam =
+              static_cast<uint32_t>(*notify_insn) == 0x7D8802A6;
+          {
+            constexpr uint32_t kXamDeviceTable = 0x81A9CB30;
+            constexpr uint32_t kXamAppFeRecord = 0x81AA0BA8;
+            constexpr uint32_t kXamStage2Done = 0x81A9B230;
+            bool hdd_ready = false;
+            bool stage2_ready = !has_17559_xam;
+            for (int i = 0; i < 1000 && !(hdd_ready && stage2_ready); ++i) {
+              if (!hdd_ready) {
+                for (uint32_t slot = 0; slot < 20; ++slot) {
+                  const auto* entry =
+                      memory()->TranslateVirtual<const xe::be<uint32_t>*>(
+                          kXamDeviceTable + slot * 0xA0);
+                  if (entry[0x7C / 4] == 1u && entry[0x80 / 4] == 3u) {
+                    hdd_ready = true;
+                    break;
+                  }
+                }
+              }
+              if (!stage2_ready) {
+                const auto* rec =
+                    memory()->TranslateVirtual<const xe::be<uint32_t>*>(
+                        kXamAppFeRecord);
+                const uint32_t stage2_marker =
+                    *memory()->TranslateVirtual<const xe::be<uint32_t>*>(
+                        kXamStage2Done);
+                if (rec[0] != 0 && rec[2] != 0 && stage2_marker != 0) {
+                  stage2_ready = true;
+                }
+              }
+              if (!(hdd_ready && stage2_ready)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+              }
+            }
+            XELOGI(
+                "real_xam: internal HDD ready={}, stage-2 init ready={} before "
+                "dashboard start",
+                hdd_ready, stage2_ready);
+          }
+          if (has_17559_xam) {
             auto notifications =
                 kernel::object_ref<kernel::XThread>(new kernel::XThread(
                     kernel_state(), 0x40000, 0, kXamTitleNotifications, 0, 0,
