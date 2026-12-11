@@ -268,7 +268,8 @@ namespace {
 constexpr uint32_t kObfuscationOverhead = 16 + 8;
 
 void HmacSha1(const uint8_t* data, size_t size, uint8_t out[20]) {
-  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), xe::kernel::util::GetXeKey(0x19), 16, data, size, out);
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1),
+                  xe::kernel::util::GetXeKey(0x19), 16, data, size, out);
 }
 
 void Rc4(const uint8_t* key, size_t key_size, uint8_t* data, size_t size) {
